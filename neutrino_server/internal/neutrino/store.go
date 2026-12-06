@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/btcsuite/btclog"
@@ -30,10 +31,19 @@ var (
 	// can reconstruct wallet history. Keys are BigEndian(height) || txid, so a
 	// cursor Seek gives records above a given height in chronological order.
 	bucketTxHistory = []byte("tx_history")
+	// bucketSpentJournal stores recently spent watched outputs, keyed by
+	// "txid:vout", so a reorg that orphans the spend can restore them.
+	bucketSpentJournal = []byte("spent_journal")
 
 	// Keys within the rescan_meta bucket.
 	keyLastScannedTip  = []byte("last_scanned_tip")
 	keyLastStartHeight = []byte("last_start_height")
+	keyScanAnchors     = []byte("scan_anchors")
+
+	// stateBuckets lists every bucket the state database owns.
+	stateBuckets = [][]byte{
+		bucketWatchedAddrs, bucketUTXOSet, bucketRescanMeta, bucketTxHistory, bucketSpentJournal,
+	}
 )
 
 // StateStore provides bbolt-backed persistence for rescan state.
@@ -54,7 +64,7 @@ func OpenStateStore(dataDir string, logger btclog.Logger) (*StateStore, error) {
 
 	// Create buckets if they don't exist.
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, bucket := range [][]byte{bucketWatchedAddrs, bucketUTXOSet, bucketRescanMeta, bucketTxHistory} {
+		for _, bucket := range stateBuckets {
 			if _, err := tx.CreateBucketIfNotExists(bucket); err != nil {
 				return fmt.Errorf("failed to create bucket %s: %w", string(bucket), err)
 			}
@@ -150,6 +160,27 @@ func (s *StateStore) RemoveWatchedAddresses(addresses map[string]struct{}) (Watc
 				return fmt.Errorf("failed to remove UTXO %s: %w", string(key), err)
 			}
 			removal.RemovedUTXOs++
+		}
+
+		// Spent-journal entries describe the same addresses' history.
+		journal := tx.Bucket(bucketSpentJournal)
+		var journalKeys [][]byte
+		if err := journal.ForEach(func(key, value []byte) error {
+			var record spentRecord
+			if err := json.Unmarshal(value, &record); err != nil {
+				return fmt.Errorf("failed to unmarshal spent record %s: %w", string(key), err)
+			}
+			if _, remove := addresses[record.UTXO.Address]; remove {
+				journalKeys = append(journalKeys, slices.Clone(key))
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, key := range journalKeys {
+			if err := journal.Delete(key); err != nil {
+				return fmt.Errorf("failed to remove spent record %s: %w", string(key), err)
+			}
 		}
 		return nil
 	})
@@ -327,7 +358,7 @@ func (s *StateStore) SaveRescanMeta(lastScannedTip, lastStartHeight int32) error
 // previously watched address information to a new client.
 func (s *StateStore) ClearPrivacyData() error {
 	return s.db.Update(func(tx *bolt.Tx) error {
-		for _, bucket := range [][]byte{bucketWatchedAddrs, bucketUTXOSet, bucketRescanMeta, bucketTxHistory} {
+		for _, bucket := range stateBuckets {
 			if err := tx.DeleteBucket(bucket); err != nil {
 				return fmt.Errorf("failed to delete bucket %s: %w", string(bucket), err)
 			}
@@ -337,6 +368,67 @@ func (s *StateStore) ClearPrivacyData() error {
 		}
 		return nil
 	})
+}
+
+// SaveReorgState persists the reorg-detection anchors and spent journal,
+// replacing any previously stored values.
+func (s *StateStore) SaveReorgState(anchors []scanAnchor, journal map[string]spentRecord) error {
+	anchorData, err := json.Marshal(anchors)
+	if err != nil {
+		return fmt.Errorf("failed to marshal scan anchors: %w", err)
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		if err := tx.Bucket(bucketRescanMeta).Put(keyScanAnchors, anchorData); err != nil {
+			return err
+		}
+		if err := tx.DeleteBucket(bucketSpentJournal); err != nil {
+			return fmt.Errorf("failed to clear spent journal: %w", err)
+		}
+		b, err := tx.CreateBucket(bucketSpentJournal)
+		if err != nil {
+			return fmt.Errorf("failed to recreate spent journal: %w", err)
+		}
+		for key, record := range journal {
+			data, err := json.Marshal(record)
+			if err != nil {
+				return fmt.Errorf("failed to marshal spent record %s: %w", key, err)
+			}
+			if err := b.Put([]byte(key), data); err != nil {
+				return fmt.Errorf("failed to save spent record %s: %w", key, err)
+			}
+		}
+		return nil
+	})
+}
+
+// LoadReorgState returns the persisted reorg-detection anchors and spent
+// journal. Stores written by older versions have neither and return empty
+// values; a corrupt anchor list is discarded, which only disables detection
+// until the next scan records new anchors.
+func (s *StateStore) LoadReorgState() ([]scanAnchor, map[string]spentRecord, error) {
+	var anchors []scanAnchor
+	journal := make(map[string]spentRecord)
+	err := s.db.View(func(tx *bolt.Tx) error {
+		if data := tx.Bucket(bucketRescanMeta).Get(keyScanAnchors); data != nil {
+			if err := json.Unmarshal(data, &anchors); err != nil {
+				s.logger.Warnf("Discarding corrupt scan anchors: %v", err)
+				anchors = nil
+			}
+		}
+		return tx.Bucket(bucketSpentJournal).ForEach(func(k, v []byte) error {
+			var record spentRecord
+			if err := json.Unmarshal(v, &record); err != nil {
+				s.logger.Warnf("Skipping corrupt spent record %s: %v", string(k), err)
+				return nil
+			}
+			journal[string(k)] = record
+			return nil
+		})
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to load reorg state: %w", err)
+	}
+	return anchors, journal, nil
 }
 
 // LoadRescanMeta returns the last scanned tip and start height.

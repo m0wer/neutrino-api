@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Detect blocks replaced by a reorg after they were scanned. Incremental scans
+  previously resumed above the scanned height, so a spend or receive in the
+  replacement block was never seen and `/v1/utxos` could keep listing a spent
+  output. Scans now rewind to the last canonical scanned block, drop outputs
+  created in replaced blocks, restore outputs spent only in them, and rescan
+  from there. Existing stores start recording block hashes on their next scan
+  without a historical rescan.
+
 ## [1.8.0] - 2026-09-08
 
 ### Changed

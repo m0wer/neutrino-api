@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime"
 	"slices"
 	"sync"
@@ -37,6 +38,13 @@ type RescanManager struct {
 	mu           sync.RWMutex
 	watchedAddrs map[string]address.Address
 	utxoSet      map[string]UTXO // key: "txid:vout"
+
+	// scanAnchors holds recently scanned block hashes in ascending height
+	// order, and spentJournal the watched outputs removed above the oldest
+	// anchor. Together they let a scan undo coverage that relied on blocks a
+	// reorg later replaced. Guarded by mu.
+	scanAnchors  []scanAnchor
+	spentJournal map[string]spentRecord
 
 	// rescanInProgress tracks the number of active rescans (atomic).
 	// Non-zero means a rescan goroutine is running.
@@ -119,6 +127,7 @@ func NewRescanManager(cs *neutrino.ChainService, logger btclog.Logger, store *St
 		store:        store,
 		watchedAddrs: make(map[string]address.Address),
 		utxoSet:      make(map[string]UTXO),
+		spentJournal: make(map[string]spentRecord),
 	}
 
 	// Load persisted state if a store is available.
@@ -156,6 +165,16 @@ func (r *RescanManager) loadPersistedState() {
 	} else if len(utxos) > 0 {
 		r.utxoSet = utxos
 		r.logger.Infof("Loaded %d UTXOs from persistent store", len(utxos))
+	}
+
+	// Load reorg-detection state. Stores written by older versions have
+	// none, which disables detection until the next scan records anchors.
+	anchors, journal, err := r.store.LoadReorgState()
+	if err != nil {
+		r.logger.Warnf("Failed to load reorg detection state from store: %v", err)
+	} else {
+		r.scanAnchors = anchors
+		r.spentJournal = journal
 	}
 
 	// Load rescan metadata.
@@ -502,6 +521,11 @@ func (r *RescanManager) RemoveWatchedAddresses(addresses []string) (WatchAddress
 		removedOutpoints = append(removedOutpoints, key)
 		memoryRemoval.RemovedUTXOs++
 	}
+	for key, record := range r.spentJournal {
+		if _, remove := addressSet[record.UTXO.Address]; remove {
+			delete(r.spentJournal, key)
+		}
+	}
 	mempool := r.mempool
 	r.mu.Unlock()
 
@@ -772,6 +796,30 @@ func (r *RescanManager) runRescanJobWithSource(job *rescanJob, source utxoScanSo
 		r.recordRescanFailure(err)
 		return err
 	}
+
+	// Coverage is only as good as the blocks it scanned. A block replaced at
+	// an already-covered height would otherwise never be scanned, hiding its
+	// spends and receives. Only global scans may undo global coverage; a
+	// forced subset scan leaves detection to the next global pass.
+	var rewind *reorgRewind
+	if job.updateCoverage {
+		r.mu.RLock()
+		anchors := slices.Clone(r.scanAnchors)
+		r.mu.RUnlock()
+		rewind, err = detectScanReorg(anchors, bestHeight, persistedStart, source)
+		if err != nil {
+			r.recordRescanFailure(err)
+			return err
+		}
+	}
+	if rewind != nil {
+		r.logger.Warnf("Reorg replaced previously scanned blocks: %s", rewind)
+		persistedTip = rewind.forkHeight
+		effectiveStart = min(effectiveStart, rewind.forkHeight+1)
+		// The rewind drops and restores outputs for every watched address, so
+		// every watched address must be rescanned from the fork.
+		job.addrs = r.watchedAddressList()
+	}
 	if bestHeight < persistedTip {
 		err = fmt.Errorf("chain tip changed during scan: current height %d is below prior coverage %d",
 			bestHeight, persistedTip)
@@ -781,6 +829,14 @@ func (r *RescanManager) runRescanJobWithSource(job *rescanJob, source utxoScanSo
 
 	// If effective start is already past the tip, nothing to scan.
 	if effectiveStart > bestHeight {
+		if rewind != nil {
+			// The reorg only disconnected blocks; undo their effects.
+			r.commitScanResult(&scanResult{
+				foundUTXOs:   map[string]UTXO{},
+				spentOutputs: map[string]int32{},
+				rewind:       rewind,
+			})
+		}
 		r.logger.Infof("Incremental rescan: already up-to-date (effective_start=%d, chain_tip=%d)",
 			effectiveStart, bestHeight)
 		r.statusMu.Lock()
@@ -811,13 +867,17 @@ func (r *RescanManager) runRescanJobWithSource(job *rescanJob, source utxoScanSo
 
 	// scanBlocks does not mutate state, so incomplete scans cannot
 	// be committed as coverage.
-	result, err := r.scanBlocks(effectiveStart, bestHeight, job.addrs, scanSource)
+	result, err := r.scanBlocks(effectiveStart, bestHeight, job.addrs, scanSource, rewind)
 	if err == nil {
 		err = scanSource.validate(context.Background())
 	}
 	if err == nil {
 		result.verifiedTipHeight = bestHeight
 		result.verifiedTipHash = targetHash.String()
+		if job.updateCoverage {
+			result.anchorRange = [2]int32{effectiveStart, bestHeight}
+			result.observedHashes = scanSource.observedHashes()
+		}
 		r.commitScanResult(result)
 	}
 
@@ -885,6 +945,8 @@ func (r *RescanManager) persistState() {
 	for k, v := range r.utxoSet {
 		utxosCopy[k] = v
 	}
+	anchorsCopy := slices.Clone(r.scanAnchors)
+	journalCopy := maps.Clone(r.spentJournal)
 	r.mu.RUnlock()
 
 	r.statusMu.RLock()
@@ -898,6 +960,10 @@ func (r *RescanManager) persistState() {
 		r.logger.Infof("Persisted %d UTXOs to state store", len(utxosCopy))
 	}
 
+	if err := r.store.SaveReorgState(anchorsCopy, journalCopy); err != nil {
+		r.logger.Warnf("Failed to persist reorg detection state: %v", err)
+	}
+
 	if err := r.store.SaveRescanMeta(tip, startHeight); err != nil {
 		r.logger.Warnf("Failed to persist rescan metadata: %v", err)
 	} else {
@@ -909,14 +975,25 @@ func (r *RescanManager) persistState() {
 // committed only after every required chain read, including spend verification,
 // has succeeded.
 type scanResult struct {
-	confirmedTxids     []string
-	foundUTXOs         map[string]UTXO
-	spentOutputs       map[string]struct{}
-	verifiedSpent      map[string]struct{}
+	confirmedTxids []string
+	foundUTXOs     map[string]UTXO
+	// spentOutputs maps every outpoint spent in a matched block to the
+	// height of the spending block.
+	spentOutputs       map[string]int32
+	verifiedSpent      map[string]int32
 	anchorAdvancements map[string]UTXO
 	txHistory          map[string]*TxHistoryRecord
 	verifiedTipHeight  int32
 	verifiedTipHash    string
+
+	// rewind is set when the scan redoes coverage after a reorg; the commit
+	// rewinds the live UTXO set to the fork before applying the scan.
+	rewind *reorgRewind
+
+	// anchorRange and observedHashes record the scanned range of a global
+	// scan so its canonical block hashes become reorg-detection anchors.
+	anchorRange    [2]int32
+	observedHashes map[int32]chainhash.Hash
 }
 
 // consistentScanSource records every header used by a scan and verifies that
@@ -967,6 +1044,14 @@ func (s *consistentScanSource) GetCFilter(blockHash chainhash.Hash) (*gcs.Filter
 
 func (s *consistentScanSource) GetBlock(blockHash chainhash.Hash) (*btcutil.Block, error) {
 	return s.source.GetBlock(blockHash)
+}
+
+// observedHashes returns a copy of every block hash the scan read. Call it
+// only after validate succeeded, when every entry is known to be canonical.
+func (s *consistentScanSource) observedHashes() map[int32]chainhash.Hash {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.observed)
 }
 
 func (s *consistentScanSource) validate(ctx context.Context) error {
@@ -1033,6 +1118,7 @@ func rescanDataUnavailable(resource string, height int32, err error) error {
 // must be committed only after the complete scan succeeds.
 func (r *RescanManager) scanBlocks(
 	startHeight, endHeight int32, addrs []address.Address, source utxoScanSource,
+	rewind *reorgRewind,
 ) (*scanResult, error) {
 	totalBlocks := endHeight - startHeight + 1
 	r.logger.Infof("Scanning blocks %d to %d (%d blocks) for %d addresses",
@@ -1159,10 +1245,14 @@ func (r *RescanManager) scanBlocks(
 	// used for phase 3 and is not committed unless all subsequent reads succeed.
 	r.mu.RLock()
 	historyEnabled := r.txHistoryEnabled && r.store != nil
-	utxoSnapshot := make(map[string]UTXO, len(r.utxoSet))
-	priorUTXOs := make(map[string]UTXO, len(r.utxoSet))
-	watchedOutpoints := make(map[string]struct{}, len(r.utxoSet))
-	for key, utxo := range r.utxoSet {
+	baseView := r.utxoSet
+	if rewind != nil {
+		baseView = r.rewoundUTXOViewLocked(rewind)
+	}
+	utxoSnapshot := make(map[string]UTXO, len(baseView))
+	priorUTXOs := make(map[string]UTXO, len(baseView))
+	watchedOutpoints := make(map[string]struct{}, len(baseView))
+	for key, utxo := range baseView {
 		priorUTXOs[key] = utxo
 		utxoSnapshot[key] = utxo
 		if historyEnabled {
@@ -1174,9 +1264,10 @@ func (r *RescanManager) scanBlocks(
 	result := &scanResult{
 		confirmedTxids:     make([]string, 0),
 		foundUTXOs:         make(map[string]UTXO),
-		spentOutputs:       make(map[string]struct{}),
+		spentOutputs:       make(map[string]int32),
 		anchorAdvancements: make(map[string]UTXO),
 		txHistory:          make(map[string]*TxHistoryRecord),
+		rewind:             rewind,
 	}
 
 	// Phase 2: fetch full blocks only for matched heights.
@@ -1201,7 +1292,7 @@ func (r *RescanManager) scanBlocks(
 			for _, txIn := range tx.MsgTx().TxIn {
 				prevOut := txIn.PreviousOutPoint
 				key := fmt.Sprintf("%s:%d", prevOut.Hash.String(), prevOut.Index)
-				result.spentOutputs[key] = struct{}{}
+				result.spentOutputs[key] = height
 				if historyEnabled {
 					if _, ok := watchedOutpoints[key]; ok {
 						spendsWatched = true
@@ -1270,6 +1361,14 @@ func (r *RescanManager) scanBlocks(
 // commitScanResult applies a complete scan result to the live and persisted
 // views. Callers must not invoke it for a scan that returned an error.
 func (r *RescanManager) commitScanResult(result *scanResult) {
+	if result.rewind != nil && r.store != nil {
+		// Records above the fork may describe orphaned blocks; this scan
+		// rewrites every surviving one.
+		if err := r.store.DeleteTxHistoryFrom(result.rewind.forkHeight + 1); err != nil {
+			r.logger.Warnf("Failed to drop tx history above reorg fork %d: %v",
+				result.rewind.forkHeight, err)
+		}
+	}
 	if len(result.txHistory) > 0 && r.store != nil {
 		recs := make([]TxHistoryRecord, 0, len(result.txHistory))
 		for _, rec := range result.txHistory {
@@ -1281,26 +1380,43 @@ func (r *RescanManager) commitScanResult(result *scanResult) {
 	}
 
 	r.mu.Lock()
+	if r.spentJournal == nil {
+		r.spentJournal = make(map[string]spentRecord)
+	}
+	if result.rewind != nil {
+		r.utxoSet = r.rewoundUTXOViewLocked(result.rewind)
+		for key, record := range r.spentJournal {
+			if record.SpentHeight > result.rewind.forkHeight {
+				delete(r.spentJournal, key)
+			}
+		}
+		r.scanAnchors = slices.DeleteFunc(r.scanAnchors, func(anchor scanAnchor) bool {
+			return anchor.Height > result.rewind.forkHeight
+		})
+	}
+
 	added := 0
 	for utxoKey, utxo := range result.foundUTXOs {
-		if _, spent := result.spentOutputs[utxoKey]; !spent {
-			utxo.VerifiedTipHeight = result.verifiedTipHeight
-			utxo.VerifiedTipHash = result.verifiedTipHash
-			r.utxoSet[utxoKey] = utxo
-			added++
+		utxo.VerifiedTipHeight = result.verifiedTipHeight
+		utxo.VerifiedTipHash = result.verifiedTipHash
+		if spentHeight, spent := result.spentOutputs[utxoKey]; spent {
+			// Created and spent within this scan: journal it so a reorg that
+			// orphans only the spend can still restore it.
+			r.spentJournal[utxoKey] = spentRecord{UTXO: utxo, SpentHeight: spentHeight}
+			continue
 		}
+		r.utxoSet[utxoKey] = utxo
+		added++
 	}
 
 	removed := 0
-	for utxoKey := range result.spentOutputs {
-		if _, existed := r.utxoSet[utxoKey]; existed {
-			delete(r.utxoSet, utxoKey)
+	for utxoKey, spentHeight := range result.spentOutputs {
+		if r.removeSpentLocked(utxoKey, spentHeight) {
 			removed++
 		}
 	}
-	for utxoKey := range result.verifiedSpent {
-		if _, existed := r.utxoSet[utxoKey]; existed {
-			delete(r.utxoSet, utxoKey)
+	for utxoKey, spentHeight := range result.verifiedSpent {
+		if r.removeSpentLocked(utxoKey, spentHeight) {
 			removed++
 		}
 	}
@@ -1313,6 +1429,12 @@ func (r *RescanManager) commitScanResult(result *scanResult) {
 		currentUTXO.VerifiedTipHash = result.verifiedTipHash
 		r.utxoSet[utxoKey] = currentUTXO
 	}
+	if result.observedHashes != nil {
+		r.scanAnchors = mergeScanAnchors(
+			r.scanAnchors, result.observedHashes, result.anchorRange[0], result.anchorRange[1],
+		)
+	}
+	pruneSpentJournal(r.spentJournal, r.scanAnchors)
 	total := len(r.utxoSet)
 	r.mu.Unlock()
 
@@ -1419,9 +1541,8 @@ func (r *RescanManager) verifyUTXOsUnspent(
 
 	removed := 0
 	r.mu.Lock()
-	for utxoKey := range spent {
-		if _, exists := r.utxoSet[utxoKey]; exists {
-			delete(r.utxoSet, utxoKey)
+	for utxoKey, spentHeight := range spent {
+		if r.removeSpentLocked(utxoKey, spentHeight) {
 			removed++
 		}
 	}
@@ -1434,8 +1555,8 @@ func (r *RescanManager) verifyUTXOsUnspent(
 // complete, so unavailable data returns an error instead of being skipped.
 func (r *RescanManager) verifyUTXOsUnspentWithSource(
 	snapshot map[string]UTXO, scanStart, scanEnd int32, source utxoScanSource,
-) (map[string]struct{}, error) {
-	spentUTXOs := make(map[string]struct{})
+) (map[string]int32, error) {
+	spentUTXOs := make(map[string]int32)
 	if len(snapshot) == 0 {
 		return spentUTXOs, nil
 	}
@@ -1508,7 +1629,7 @@ func (r *RescanManager) verifyUTXOsUnspentWithSource(
 				for _, txIn := range tx.MsgTx().TxIn {
 					prevOut := txIn.PreviousOutPoint
 					if prevOut.Hash.IsEqual(targetHash) && prevOut.Index == utxo.Vout {
-						spentUTXOs[utxoKey] = struct{}{}
+						spentUTXOs[utxoKey] = height
 						r.logger.Infof("Spend verify: %s spent at height %d in tx %s",
 							utxoKey, height, tx.Hash().String())
 						break
@@ -1527,6 +1648,42 @@ func (r *RescanManager) verifyUTXOsUnspentWithSource(
 	r.logger.Infof("Spend verification complete: checked %d UTXOs in %s, found %d spent",
 		len(snapshot), time.Since(verifyStart).Round(time.Millisecond), len(spentUTXOs))
 	return spentUTXOs, nil
+}
+
+// removeSpentLocked removes a spent watched UTXO and journals it with its
+// spend height. Callers must hold mu.
+func (r *RescanManager) removeSpentLocked(utxoKey string, spentHeight int32) bool {
+	utxo, existed := r.utxoSet[utxoKey]
+	if !existed {
+		return false
+	}
+	delete(r.utxoSet, utxoKey)
+	if r.spentJournal == nil {
+		r.spentJournal = make(map[string]spentRecord)
+	}
+	r.spentJournal[utxoKey] = spentRecord{UTXO: utxo, SpentHeight: spentHeight}
+	return true
+}
+
+// rewoundUTXOViewLocked returns the watched UTXO view as of the reorg fork.
+// Callers must hold mu.
+func (r *RescanManager) rewoundUTXOViewLocked(rewind *reorgRewind) map[string]UTXO {
+	watched := make(map[string]struct{}, len(r.watchedAddrs))
+	for addrStr := range r.watchedAddrs {
+		watched[addrStr] = struct{}{}
+	}
+	return rewindUTXOView(r.utxoSet, r.spentJournal, watched, rewind)
+}
+
+// watchedAddressList returns every watched address.
+func (r *RescanManager) watchedAddressList() []address.Address {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	addrs := make([]address.Address, 0, len(r.watchedAddrs))
+	for _, addr := range r.watchedAddrs {
+		addrs = append(addrs, addr)
+	}
+	return addrs
 }
 
 // AddUTXO adds a UTXO to the set (for use by notification handlers).

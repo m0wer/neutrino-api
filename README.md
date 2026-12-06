@@ -466,6 +466,12 @@ partial, or older provenance is not backfilled as verified and does not trigger
 an automatic historical rescan. Such outputs can take longer to verify on demand.
 Newly discovered outputs gain provenance after a complete scan; an existing
 anchor advances only when the scan covers a contiguous extension on that chain.
+Global scans also record the hashes of recently scanned blocks. When a later
+scan finds one of them replaced, it rewinds to the last block that is still
+canonical: outputs created above that block are dropped, outputs spent only in
+replaced blocks are restored, and the range is rescanned. Installations without
+recorded hashes start recording them on their next scan; blocks replaced before
+the upgrade still need a forced rescan.
 The UTXO-list and transaction-history endpoints remain cached discovery views,
 not authoritative reorg-safe payment or spend verification. Use the single-UTXO
 endpoint for a specific outpoint before relying on its unspent status.
@@ -615,7 +621,8 @@ python3 scripts/test-utxo-reorg.py
 
 It builds the current daemon in an isolated regtest Compose project, creates a
 throwaway wallet, and checks persisted-cache rejection after a restart and fork
-replacement. The replacement branch gains greater work before adoption; unit
+replacement, and that the next incremental scan drops the output spent on the
+replacement branch. The replacement branch gains greater work before adoption; unit
 tests separately cover same-height hash changes. No ports are published, and
 the fixture removes its own containers and volumes on exit.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise persisted single-UTXO verification across an offline regtest reorg."""
+"""Exercise watched-UTXO coverage and single-UTXO verification across an offline regtest reorg."""
 
 from __future__ import annotations
 
@@ -378,23 +378,20 @@ def run_scenario(regression: ReorgRegression) -> dict[str, Any]:
         incremental_coverage.get("last_start_height") == payment_height,
         f"incremental rescan changed the global scan start: {incremental_coverage}",
     )
-    stale_cached = regression.api(
+    # The old tip was scanned before the reorg, so coverage already includes
+    # its height. The incremental scan must detect that the scanned block was
+    # replaced and rescan it, or the bulk listing keeps the spent output.
+    rescanned = regression.api(
         "POST", "/v1/utxos", {"addresses": [watched_address], "include_mempool": False}
     )
     stale_matches = [
         utxo
-        for utxo in stale_cached.get("utxos", [])
+        for utxo in rescanned.get("utxos", [])
         if utxo.get("txid") == payment_txid and int(utxo.get("vout", -1)) == payment_vout
     ]
-    require(len(stale_matches) == 1, f"suffix scan unexpectedly removed cached target UTXO: {stale_cached}")
-    stale_utxo = stale_matches[0]
     require(
-        stale_utxo.get("verified_tip_height") == old_tip_height,
-        f"suffix scan re-certified stale UTXO height: {stale_utxo}",
-    )
-    require(
-        stale_utxo.get("verified_tip_hash") == old_tip_hash,
-        f"suffix scan re-certified stale UTXO hash: {stale_utxo}",
+        not stale_matches,
+        f"incremental scan kept a UTXO spent in the replacement block: {rescanned}",
     )
     spent = regression.api(
         "GET",
