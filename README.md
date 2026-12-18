@@ -259,11 +259,14 @@ Response:
     "utxos": 3,
     "spends": 1,
     "peers": 8
-  }
+  },
+  "utxo_batch_lookup": true,
+  "filter_prefetch_start": 714880,
+  "filter_prefetch_height": 820000
 }
 ```
 
-The `mempool` object is omitted when `MEMPOOL_ENABLED=false`. `entries` counts watched mempool txs, `utxos` counts unconfirmed outputs paying watched addresses, `spends` counts unconfirmed spends of watched outpoints, and `peers` reflects how many connected peers the tracker is subscribed to. `tx_history_enabled` reflects whether confirmed transaction history is being persisted for `GET /v1/transactions`.
+The `mempool` object is omitted when `MEMPOOL_ENABLED=false`. `entries` counts watched mempool txs, `utxos` counts unconfirmed outputs paying watched addresses, `spends` counts unconfirmed spends of watched outpoints, and `peers` reflects how many connected peers the tracker is subscribed to. `tx_history_enabled` reflects whether confirmed transaction history is being persisted for `GET /v1/transactions`. `utxo_batch_lookup` advertises `POST /v1/utxos/lookup`. `filter_prefetch_start` and `filter_prefetch_height` describe this process's background filter prefetch (first pass start and highest height reached); they are omitted while unknown or when prefetch is disabled. They are scheduling hints for choosing a cheap scan range, not proof that every filter is stored locally.
 
 ### Block Header
 
@@ -475,6 +478,48 @@ the upgrade still need a forced rescan.
 The UTXO-list and transaction-history endpoints remain cached discovery views,
 not authoritative reorg-safe payment or spend verification. Use the single-UTXO
 endpoint for a specific outpoint before relying on its unspent status.
+
+### Batch UTXO Lookup
+
+Check many outpoints with one compact filter pass from `start_height` to the tip. Nothing is added to the watch list, the UTXO set, transaction history, or rescan coverage.
+
+```bash
+curl -X POST http://localhost:8334/v1/utxos/lookup \
+  -H "Content-Type: application/json" \
+  -d '{
+    "start_height": 610000,
+    "outpoints": [
+      {"txid": "4b36c31dacf6a1b72cfd9cece16813001921b14f4413dce9278899d218a25044", "vout": 0, "address": "bc1qs8efrjj5nrkfgxcpfll5wxfqrwngjww4vxdggs"}
+    ]
+  }'
+```
+
+Response (results in request order):
+```json
+{
+  "start_height": 610000,
+  "tip_height": 928900,
+  "tip_hash": "00000000000000000001...",
+  "results": [
+    {
+      "txid": "4b36c31dacf6a1b72cfd9cece16813001921b14f4413dce9278899d218a25044",
+      "vout": 0,
+      "address": "bc1qs8efrjj5nrkfgxcpfll5wxfqrwngjww4vxdggs",
+      "status": "unspent",
+      "value": 100000,
+      "scriptpubkey": "001481f291ca549...",
+      "block_height": 928819
+    }
+  ]
+}
+```
+
+- `status` is `unspent`, `spent` (with `block_height`, `spending_txid`, `spending_input`, `spending_height`), `not_found`, or `script_mismatch` (the output was found but pays a different script than `address`). Per-outpoint conclusions never fail the rest of the batch.
+- `not_found` means the output's creation was not observed in `[start_height, tip_height]`. Creation blocks are found through `address`, so an output created before `start_height`, or queried with the wrong address, is also reported as `not_found`. It proves absence only when `start_height` is at or below the earliest height the output could have been created.
+- Every result is certified against the chain ending at `tip_hash`. A filter or block that cannot be read or a chain change during the scan returns `503` with no partial results. More matched blocks than the scan budget (four per distinct script plus 256) returns `422`; retrying the same request cannot succeed, so split it.
+- Unspent results carry the `mempool_spending_*` fields like the single-UTXO endpoint unless `"include_mempool": false`. The mempool tracker only records spends of watched outpoints, so absent fields do not prove that no unconfirmed spend exists.
+- Limits: at most 1000 outpoints and 256 KiB per request. Malformed txids or addresses, or a `start_height` above the tip, return `400` for the whole request. One batch scans at a time and up to four more wait for the slot; a full queue returns `429` with `Retry-After`. The 180-second deadline includes queue time and returns `504` when it expires; a scan that is still finishing after its deadline keeps the slot until it exits.
+- Scans that reach below locally stored filters fetch them from peers one at a time, which is much slower. Use `filter_prefetch_start` from `/v1/status` to choose a start height the server can answer quickly.
 
 ### Get Transaction (mempool only)
 

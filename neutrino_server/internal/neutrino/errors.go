@@ -66,6 +66,19 @@ func (e *BadRequestError) Error() string {
 	return e.Message
 }
 
+// ScanBudgetError reports that a lookup matched more blocks than it may fetch.
+// Retrying the same request cannot succeed; split it or narrow its range.
+// This should result in HTTP 422 responses.
+type ScanBudgetError struct {
+	Matched int
+	Budget  int
+}
+
+func (e *ScanBudgetError) Error() string {
+	return fmt.Sprintf("scan matched %d blocks, more than the budget of %d; split the request",
+		e.Matched, e.Budget)
+}
+
 // NewBadRequestError creates a new BadRequestError.
 func NewBadRequestError(message string) *BadRequestError {
 	return &BadRequestError{Message: message}

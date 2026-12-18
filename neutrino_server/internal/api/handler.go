@@ -12,6 +12,8 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -26,6 +28,22 @@ import (
 // server write timeout expires.
 const UTXOLookupTimeout = 25 * time.Second
 
+// BatchUTXOLookupTimeout bounds one POST /v1/utxos/lookup scan, including the
+// time spent waiting for the scan slot.
+const BatchUTXOLookupTimeout = 180 * time.Second
+
+// BatchUTXOLookupBodyLimit fits the maximum number of outpoints with
+// maximum-length addresses plus JSON framing.
+const BatchUTXOLookupBodyLimit = 256 << 10
+
+// batchUTXOLookupQueue is how many batch lookups may wait for the single scan
+// slot before new requests are rejected with 429.
+const batchUTXOLookupQueue = 4
+
+// writeTimeoutSlack covers a canceled scan finishing its current bounded peer
+// query and the response being written.
+const writeTimeoutSlack = 35 * time.Second
+
 // WatchAddressRemovalBodyLimit leaves room for 1,000 maximum-length Bitcoin
 // addresses plus JSON framing without allowing unbounded request allocation.
 const WatchAddressRemovalBodyLimit = 128 << 10
@@ -38,6 +56,7 @@ type NodeInterface interface {
 	BroadcastTransaction(tx *wire.MsgTx) error
 	GetUTXOs(addresses []string) ([]neutrino.UTXO, error)
 	GetUTXO(ctx context.Context, txid string, vout uint32, address string, startHeight int32) (*neutrino.UTXOSpendReport, error)
+	LookupUTXOs(ctx context.Context, startHeight int32, queries []neutrino.BatchUTXOQuery) (*neutrino.BatchUTXOReport, error)
 	WatchAddress(address string) error
 	RemoveWatchedAddresses(addresses []string) (neutrino.WatchAddressRemoval, error)
 	StartRescan(startHeight int32, addresses []string, force bool) error
@@ -61,6 +80,10 @@ type Handler struct {
 	logger            btclog.Logger
 	version           string
 	utxoLookupTimeout time.Duration
+
+	batchLookupTimeout time.Duration
+	batchLookupSlot    chan struct{}
+	batchLookupPending atomic.Int32
 }
 
 // NewHandler creates a new API handler.
@@ -75,6 +98,9 @@ func NewHandler(node NodeInterface, logger btclog.Logger, version ...string) *Ha
 		logger:            logger,
 		version:           resolvedVersion,
 		utxoLookupTimeout: UTXOLookupTimeout,
+
+		batchLookupTimeout: BatchUTXOLookupTimeout,
+		batchLookupSlot:    make(chan struct{}, 1),
 	}
 }
 
@@ -98,6 +124,7 @@ func (h *Handler) RegisterRoutes(r *mux.Router) {
 
 	// UTXO operations
 	r.HandleFunc("/v1/utxos", h.handleGetUTXOs).Methods("POST")
+	r.HandleFunc("/v1/utxos/lookup", h.handleLookupUTXOs).Methods("POST")
 	r.HandleFunc("/v1/utxo/{txid}/{vout}", h.handleGetUTXO).Methods("GET")
 
 	// Watch operations
@@ -122,6 +149,11 @@ type statusRecorder struct {
 func (rec *statusRecorder) WriteHeader(code int) {
 	rec.statusCode = code
 	rec.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (rec *statusRecorder) Unwrap() http.ResponseWriter {
+	return rec.ResponseWriter
 }
 
 // loggingMiddleware logs every HTTP request with method, path, status, and duration.
@@ -409,22 +441,7 @@ func (h *Handler) handleGetUTXO(w http.ResponseWriter, r *http.Request) {
 
 	report, err := h.node.GetUTXO(ctx, txid, uint32(vout), address, startHeight)
 	if err != nil {
-		// Check for typed errors to return appropriate status codes
-		var notFoundErr *neutrino.NotFoundError
-		var badRequestErr *neutrino.BadRequestError
-		var unavailableErr *neutrino.UnavailableError
-
-		if errors.Is(err, context.DeadlineExceeded) {
-			h.errorResponse(w, http.StatusGatewayTimeout, "UTXO lookup timed out")
-		} else if errors.As(err, &unavailableErr) {
-			h.errorResponse(w, http.StatusServiceUnavailable, err.Error())
-		} else if errors.As(err, &notFoundErr) {
-			h.errorResponse(w, http.StatusNotFound, err.Error())
-		} else if errors.As(err, &badRequestErr) {
-			h.errorResponse(w, http.StatusBadRequest, err.Error())
-		} else {
-			h.errorResponse(w, http.StatusInternalServerError, err.Error())
-		}
+		h.lookupErrorResponse(w, err)
 		return
 	}
 
@@ -451,6 +468,121 @@ func (h *Handler) handleGetUTXO(w http.ResponseWriter, r *http.Request) {
 				"mempool_spend_first_seen": spend.FirstSeen,
 			})
 			return
+		}
+	}
+
+	h.jsonResponse(w, report)
+}
+
+// lookupErrorResponse maps typed UTXO lookup errors to HTTP status codes.
+func (h *Handler) lookupErrorResponse(w http.ResponseWriter, err error) {
+	var notFoundErr *neutrino.NotFoundError
+	var badRequestErr *neutrino.BadRequestError
+	var unavailableErr *neutrino.UnavailableError
+	var budgetErr *neutrino.ScanBudgetError
+
+	if errors.Is(err, context.DeadlineExceeded) {
+		h.errorResponse(w, http.StatusGatewayTimeout, "UTXO lookup timed out")
+	} else if errors.As(err, &budgetErr) {
+		h.errorResponse(w, http.StatusUnprocessableEntity, err.Error())
+	} else if errors.As(err, &unavailableErr) {
+		h.errorResponse(w, http.StatusServiceUnavailable, err.Error())
+	} else if errors.As(err, &notFoundErr) {
+		h.errorResponse(w, http.StatusNotFound, err.Error())
+	} else if errors.As(err, &badRequestErr) {
+		h.errorResponse(w, http.StatusBadRequest, err.Error())
+	} else {
+		h.errorResponse(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+// Batch UTXO lookup endpoint. One compact filter pass answers every outpoint;
+// scans run one at a time and a short queue waits for the slot.
+func (h *Handler) handleLookupUTXOs(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, BatchUTXOLookupBodyLimit)
+	var req struct {
+		StartHeight    *int32                    `json:"start_height"`
+		Outpoints      []neutrino.BatchUTXOQuery `json:"outpoints"`
+		IncludeMempool *bool                     `json:"include_mempool,omitempty"`
+	}
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&req); err != nil {
+		h.errorResponse(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		h.errorResponse(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.StartHeight == nil {
+		h.errorResponse(w, http.StatusBadRequest, "start_height is required")
+		return
+	}
+
+	if h.batchLookupPending.Add(1) > batchUTXOLookupQueue+1 {
+		h.batchLookupPending.Add(-1)
+		w.Header().Set("Retry-After", strconv.Itoa(int(h.batchLookupTimeout/time.Second)/2))
+		h.errorResponse(w, http.StatusTooManyRequests, "batch UTXO lookup queue is full")
+		return
+	}
+	defer h.batchLookupPending.Add(-1)
+
+	if err := http.NewResponseController(w).SetWriteDeadline(
+		time.Now().Add(h.batchLookupTimeout + writeTimeoutSlack)); err != nil {
+		h.logger.Warnf("Batch UTXO lookup: cannot extend write deadline: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), h.batchLookupTimeout)
+	defer cancel()
+
+	select {
+	case h.batchLookupSlot <- struct{}{}:
+	case <-ctx.Done():
+		h.lookupErrorResponse(w, ctx.Err())
+		return
+	}
+
+	// The scan owns the slot until it actually exits. Filter reads are not
+	// context-aware, so a canceled scan may outlive this request; the next
+	// batch waits for it instead of running alongside.
+	type outcome struct {
+		report *neutrino.BatchUTXOReport
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		defer func() { <-h.batchLookupSlot }()
+		report, err := h.node.LookupUTXOs(ctx, *req.StartHeight, req.Outpoints)
+		done <- outcome{report: report, err: err}
+	}()
+	var res outcome
+	select {
+	case res = <-done:
+	case <-ctx.Done():
+		select {
+		case res = <-done:
+		default:
+			h.lookupErrorResponse(w, ctx.Err())
+			return
+		}
+	}
+	report, err := res.report, res.err
+	if err != nil {
+		h.lookupErrorResponse(w, err)
+		return
+	}
+
+	if req.IncludeMempool == nil || *req.IncludeMempool {
+		for i := range report.Results {
+			result := &report.Results[i]
+			if result.Status != neutrino.BatchUTXOUnspent {
+				continue
+			}
+			if spend, ok := h.node.GetMempoolSpend(strings.ToLower(result.TxID), result.Vout); ok {
+				inputIndex := int(spend.InputIndex)
+				result.MempoolSpendingTxID = spend.SpendingTxID
+				result.MempoolSpendingInput = &inputIndex
+				result.MempoolSpendFirstSeen = spend.FirstSeen
+			}
 		}
 	}
 

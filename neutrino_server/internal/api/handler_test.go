@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 type mockNode struct {
 	getUTXOs               func(addresses []string) ([]neutrino.UTXO, error)
 	getUTXO                func(ctx context.Context, txid string, vout uint32, address string, startHeight int32) (*neutrino.UTXOSpendReport, error)
+	lookupUTXOs            func(ctx context.Context, startHeight int32, queries []neutrino.BatchUTXOQuery) (*neutrino.BatchUTXOReport, error)
 	mempoolUTXOs           func(addresses []string) []neutrino.MempoolUTXO
 	mempoolSpend           func(txid string, vout uint32) (neutrino.MempoolSpend, bool)
 	mempoolTx              func(txid string) (*wire.MsgTx, bool)
@@ -86,6 +89,13 @@ func (m *mockNode) GetUTXO(ctx context.Context, txid string, vout uint32, addres
 		Value:        100000000,
 		ScriptPubKey: "76a914...",
 	}, nil
+}
+
+func (m *mockNode) LookupUTXOs(ctx context.Context, startHeight int32, queries []neutrino.BatchUTXOQuery) (*neutrino.BatchUTXOReport, error) {
+	if m.lookupUTXOs != nil {
+		return m.lookupUTXOs(ctx, startHeight, queries)
+	}
+	return &neutrino.BatchUTXOReport{StartHeight: startHeight, Results: []neutrino.BatchUTXOResult{}}, nil
 }
 
 func (m *mockNode) WatchAddress(address string) error {
@@ -1464,5 +1474,246 @@ func TestHandleGetTransactions_InvalidSince(t *testing.T) {
 	router.ServeHTTP(rr, req)
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", rr.Code)
+	}
+}
+
+const batchTestBody = `{"start_height": 100, "outpoints": [` +
+	`{"txid": "` + "abababababababababababababababababababababababababababababababab" +
+	`", "vout": 1, "address": "bcrt1qexample"}]}`
+
+func newBatchTestRouter(node *mockNode) (*Handler, *mux.Router) {
+	handler := NewHandler(node, btclog.Disabled)
+	router := mux.NewRouter()
+	handler.RegisterRoutes(router)
+	return handler, router
+}
+
+func postBatch(router http.Handler, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/v1/utxos/lookup", strings.NewReader(body))
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestLookupUTXOsHandlerAddsMempoolSpendToUnspentResults(t *testing.T) {
+	var gotStart int32
+	var gotQueries []neutrino.BatchUTXOQuery
+	node := &mockNode{
+		lookupUTXOs: func(_ context.Context, start int32, queries []neutrino.BatchUTXOQuery) (*neutrino.BatchUTXOReport, error) {
+			gotStart, gotQueries = start, queries
+			return &neutrino.BatchUTXOReport{StartHeight: start, TipHeight: 200, Results: []neutrino.BatchUTXOResult{
+				{TxID: queries[0].TxID, Vout: 1, Status: neutrino.BatchUTXOUnspent},
+				{TxID: queries[0].TxID, Vout: 2, Status: neutrino.BatchUTXONotFound},
+			}}, nil
+		},
+		mempoolSpend: func(string, uint32) (neutrino.MempoolSpend, bool) {
+			return neutrino.MempoolSpend{SpendingTxID: "cd", InputIndex: 3, FirstSeen: 42}, true
+		},
+	}
+	_, router := newBatchTestRouter(node)
+
+	rr := postBatch(router, batchTestBody)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rr.Code, rr.Body.String())
+	}
+	if gotStart != 100 || len(gotQueries) != 1 || gotQueries[0].Vout != 1 || gotQueries[0].Address != "bcrt1qexample" {
+		t.Fatalf("node received start=%d queries=%+v", gotStart, gotQueries)
+	}
+	var report neutrino.BatchUTXOReport
+	if err := json.Unmarshal(rr.Body.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if r := report.Results[0]; r.MempoolSpendingTxID != "cd" || r.MempoolSpendingInput == nil || *r.MempoolSpendingInput != 3 {
+		t.Errorf("unspent result lacks mempool spend: %+v", r)
+	}
+	if r := report.Results[1]; r.MempoolSpendingTxID != "" {
+		t.Errorf("not_found result got mempool spend: %+v", r)
+	}
+
+	rr = postBatch(router, strings.Replace(batchTestBody, `"start_height"`, `"include_mempool": false, "start_height"`, 1))
+	if strings.Contains(rr.Body.String(), "mempool_spending_txid") {
+		t.Errorf("include_mempool=false still returned mempool fields: %s", rr.Body.String())
+	}
+}
+
+func TestLookupUTXOsHandlerErrorMapping(t *testing.T) {
+	tests := map[string]struct {
+		body string
+		err  error
+		want int
+	}{
+		"invalid json":   {body: "{", want: http.StatusBadRequest},
+		"trailing data":  {body: batchTestBody + "{}", want: http.StatusBadRequest},
+		"scan budget":    {body: batchTestBody, err: &neutrino.ScanBudgetError{Matched: 9, Budget: 4}, want: http.StatusUnprocessableEntity},
+		"missing start":  {body: `{"outpoints": []}`, want: http.StatusBadRequest},
+		"oversized body": {body: `{"start_height": 1, "outpoints": [` + strings.Repeat(" ", BatchUTXOLookupBodyLimit) + `]}`, want: http.StatusBadRequest},
+		"bad request":    {body: batchTestBody, err: neutrino.NewBadRequestError("outpoints[0]: invalid address"), want: http.StatusBadRequest},
+		"unavailable":    {body: batchTestBody, err: neutrino.NewUnavailableError("compact filter", 7, nil), want: http.StatusServiceUnavailable},
+		"deadline":       {body: batchTestBody, err: context.DeadlineExceeded, want: http.StatusGatewayTimeout},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			called := false
+			_, router := newBatchTestRouter(&mockNode{
+				lookupUTXOs: func(context.Context, int32, []neutrino.BatchUTXOQuery) (*neutrino.BatchUTXOReport, error) {
+					called = true
+					return nil, tt.err
+				},
+			})
+			rr := postBatch(router, tt.body)
+			if rr.Code != tt.want {
+				t.Fatalf("status = %d, want %d (body %s)", rr.Code, tt.want, rr.Body.String())
+			}
+			if tt.err == nil && called {
+				t.Fatal("node was called for an invalid body")
+			}
+		})
+	}
+}
+
+func TestLookupUTXOsHandlerRunsOneScanAndRejectsFullQueue(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{}, batchUTXOLookupQueue+2)
+	var mu sync.Mutex
+	active, maxActive := 0, 0
+	node := &mockNode{
+		lookupUTXOs: func(_ context.Context, start int32, _ []neutrino.BatchUTXOQuery) (*neutrino.BatchUTXOReport, error) {
+			mu.Lock()
+			active++
+			maxActive = max(maxActive, active)
+			mu.Unlock()
+			started <- struct{}{}
+			<-release
+			mu.Lock()
+			active--
+			mu.Unlock()
+			return &neutrino.BatchUTXOReport{StartHeight: start, Results: []neutrino.BatchUTXOResult{}}, nil
+		},
+	}
+	handler, router := newBatchTestRouter(node)
+
+	var wg sync.WaitGroup
+	codes := make(chan int, batchUTXOLookupQueue+1)
+	for range batchUTXOLookupQueue + 1 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes <- postBatch(router, batchTestBody).Code
+		}()
+	}
+	<-started
+	deadline := time.Now().Add(5 * time.Second)
+	for handler.batchLookupPending.Load() < batchUTXOLookupQueue+1 {
+		if time.Now().After(deadline) {
+			t.Fatal("requests did not queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	rr := postBatch(router, batchTestBody)
+	if rr.Code != http.StatusTooManyRequests || rr.Header().Get("Retry-After") == "" {
+		t.Fatalf("overflow request: status %d, Retry-After %q", rr.Code, rr.Header().Get("Retry-After"))
+	}
+
+	close(release)
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("queued request status = %d", code)
+		}
+	}
+	if maxActive != 1 {
+		t.Errorf("concurrent scans = %d, want 1", maxActive)
+	}
+}
+
+func TestLookupUTXOsHandlerMempoolOverlayIgnoresTxIDCase(t *testing.T) {
+	upper := strings.Repeat("AB", 32)
+	var asked string
+	_, router := newBatchTestRouter(&mockNode{
+		lookupUTXOs: func(_ context.Context, _ int32, queries []neutrino.BatchUTXOQuery) (*neutrino.BatchUTXOReport, error) {
+			return &neutrino.BatchUTXOReport{Results: []neutrino.BatchUTXOResult{
+				{TxID: queries[0].TxID, Vout: 1, Status: neutrino.BatchUTXOUnspent},
+			}}, nil
+		},
+		mempoolSpend: func(txid string, _ uint32) (neutrino.MempoolSpend, bool) {
+			asked = txid
+			return neutrino.MempoolSpend{SpendingTxID: "cd"}, txid == strings.ToLower(upper)
+		},
+	})
+	rr := postBatch(router, strings.Replace(batchTestBody, strings.Repeat("ab", 32), upper, 1))
+	if !strings.Contains(rr.Body.String(), `"txid":"`+upper+`"`) ||
+		!strings.Contains(rr.Body.String(), `"mempool_spending_txid":"cd"`) {
+		t.Fatalf("mempool lookup used %q, body %s", asked, rr.Body.String())
+	}
+}
+
+func TestLookupUTXOsHandlerTimesOutWhileScanKeepsSlot(t *testing.T) {
+	release := make(chan struct{})
+	exited := make(chan struct{})
+	handler, router := newBatchTestRouter(&mockNode{
+		lookupUTXOs: func(context.Context, int32, []neutrino.BatchUTXOQuery) (*neutrino.BatchUTXOReport, error) {
+			defer close(exited)
+			<-release
+			return nil, context.DeadlineExceeded
+		},
+	})
+	handler.batchLookupTimeout = 50 * time.Millisecond
+
+	started := time.Now()
+	if rr := postBatch(router, batchTestBody); rr.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504", rr.Code)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("handler waited %s for an uncancelable scan", elapsed)
+	}
+	select {
+	case handler.batchLookupSlot <- struct{}{}:
+		t.Fatal("scan slot was released while the scan was still running")
+	default:
+	}
+
+	close(release)
+	<-exited
+	select {
+	case handler.batchLookupSlot <- struct{}{}:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scan slot was not released after the scan exited")
+	}
+}
+
+func TestLookupUTXOsHandlerQueueWaitCountsAgainstDeadline(t *testing.T) {
+	handler, router := newBatchTestRouter(&mockNode{})
+	handler.batchLookupTimeout = 20 * time.Millisecond
+	handler.batchLookupSlot <- struct{}{}
+
+	if rr := postBatch(router, batchTestBody); rr.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504", rr.Code)
+	}
+}
+
+func TestLookupUTXOsHandlerOutlivesServerWriteTimeout(t *testing.T) {
+	handler := NewHandler(&mockNode{
+		lookupUTXOs: func(_ context.Context, start int32, _ []neutrino.BatchUTXOQuery) (*neutrino.BatchUTXOReport, error) {
+			time.Sleep(300 * time.Millisecond)
+			return &neutrino.BatchUTXOReport{StartHeight: start, TipHeight: 9, Results: []neutrino.BatchUTXOResult{}}, nil
+		},
+	}, btclog.Disabled)
+	router := mux.NewRouter()
+	handler.RegisterRoutes(router)
+	server := httptest.NewUnstartedServer(router)
+	server.Config.WriteTimeout = 100 * time.Millisecond
+	server.Start()
+	defer server.Close()
+
+	resp, err := http.Post(server.URL+"/v1/utxos/lookup", "application/json", bytes.NewBufferString(batchTestBody))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"tip_height":9`) {
+		t.Fatalf("status %d, body %q, err %v", resp.StatusCode, body, err)
 	}
 }

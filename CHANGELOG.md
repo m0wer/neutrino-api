@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `POST /v1/utxos/lookup`, a stateless batch lookup that checks up to
+  1000 outpoints with one compact filter pass and reports each as unspent,
+  spent, not found, or script mismatch against a validated chain snapshot.
+  Clients such as fidelity bond verifiers no longer need one full scan per
+  outpoint. `/v1/status` advertises it with `utxo_batch_lookup` and reports
+  background prefetch progress as `filter_prefetch_start` and
+  `filter_prefetch_height`.
+
 ### Fixed
 
 - Detect blocks replaced by a reorg after they were scanned. Incremental scans

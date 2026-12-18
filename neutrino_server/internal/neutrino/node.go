@@ -114,8 +114,12 @@ type Node struct {
 	prefetchMu         sync.RWMutex
 	prefetchInProgress bool
 	prefetchLastHeight int32
-	prefetchQuit       chan struct{}
-	prefetchDone       chan struct{}
+	// prefetchStartHeight is the start of the first prefetch pass in this
+	// process; valid only when prefetchStartKnown is true.
+	prefetchStartHeight int32
+	prefetchStartKnown  bool
+	prefetchQuit        chan struct{}
+	prefetchDone        chan struct{}
 }
 
 // UTXO represents an unspent transaction output.
@@ -177,6 +181,15 @@ type Status struct {
 	MempoolEnabled   bool          `json:"mempool_enabled"`
 	TxHistoryEnabled bool          `json:"tx_history_enabled"`
 	Mempool          *MempoolStats `json:"mempool,omitempty"`
+
+	// UTXOBatchLookup advertises POST /v1/utxos/lookup.
+	UTXOBatchLookup bool `json:"utxo_batch_lookup"`
+	// FilterPrefetchStart and FilterPrefetchHeight describe the background
+	// filter prefetch of this process. They are scheduling hints for choosing
+	// a cheap scan range, not proof that every filter is stored locally, and
+	// are omitted while unknown or when prefetch is disabled.
+	FilterPrefetchStart  *int32 `json:"filter_prefetch_start,omitempty"`
+	FilterPrefetchHeight *int32 `json:"filter_prefetch_height,omitempty"`
 }
 
 // NewNode creates a new neutrino node.
@@ -622,6 +635,8 @@ func (n *Node) Stop() error {
 
 // GetStatus returns the current node status.
 func (n *Node) GetStatus() Status {
+	prefetchStart, prefetchHeight := n.prefetchProgress()
+
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 
@@ -651,7 +666,29 @@ func (n *Node) GetStatus() Status {
 		MempoolEnabled:   n.config != nil && n.config.MempoolEnabled,
 		TxHistoryEnabled: n.config != nil && n.config.TxHistoryEnabled,
 		Mempool:          mempoolStats,
+
+		UTXOBatchLookup:      true,
+		FilterPrefetchStart:  prefetchStart,
+		FilterPrefetchHeight: prefetchHeight,
 	}
+}
+
+// prefetchProgress returns the first prefetch pass start and the highest
+// height prefetch has processed since, or nil for anything not yet known.
+func (n *Node) prefetchProgress() (start, height *int32) {
+	n.prefetchMu.RLock()
+	defer n.prefetchMu.RUnlock()
+
+	if !n.prefetchStartKnown {
+		return nil, nil
+	}
+	startHeight := n.prefetchStartHeight
+	start = &startHeight
+	if n.prefetchLastHeight >= startHeight {
+		lastHeight := n.prefetchLastHeight
+		height = &lastHeight
+	}
+	return start, height
 }
 
 // GetBlockHeight returns the current block height.
@@ -1296,6 +1333,10 @@ func (n *Node) runPrefetchPass(workers int) {
 
 	n.prefetchMu.Lock()
 	n.prefetchInProgress = true
+	if !n.prefetchStartKnown {
+		n.prefetchStartHeight = start
+		n.prefetchStartKnown = true
+	}
 	n.prefetchMu.Unlock()
 	defer func() {
 		n.prefetchMu.Lock()
