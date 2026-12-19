@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-19
+
 ### Added
 
 - Add `POST /v1/utxos/lookup`, a stateless batch lookup that checks up to
@@ -16,6 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   outpoint. `/v1/status` advertises it with `utxo_batch_lookup` and reports
   background prefetch progress as `filter_prefetch_start` and
   `filter_prefetch_height`.
+
+### Changed
+
+- Update the build and CI toolchain to Go 1.27.5, which includes security
+  fixes released since 1.27.1, and the runtime image to Alpine 3.25.1. Go
+  1.27.5 images are only published for Alpine 3.24 and later.
+- Update btcd to v0.28.0 (with its `address`, `btcutil`, `chaincfg`,
+  `txscript` and `wire` v2 modules), which includes security fixes, and
+  refresh compatible Go dependencies, including `golang.org/x/net` v0.65.0 and
+  `golang.org/x/crypto` v0.62.0.
+- Update staticcheck to 2026.2.2 and the GitHub Actions used by CI and
+  releases to their latest releases.
 
 ### Fixed
 

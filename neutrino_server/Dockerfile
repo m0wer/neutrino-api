@@ -1,5 +1,5 @@
 # Build stage
-FROM golang:1.27.1-alpine3.23 AS builder
+FROM golang:1.27.5-alpine3.25 AS builder
 
 ARG VERSION=dev
 
@@ -22,7 +22,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
     -o neutrinod ./cmd/neutrinod
 
 # Runtime stage
-FROM alpine:3.23.5
+FROM alpine:3.25.1
 RUN apk add --no-cache ca-certificates tzdata
 
 # Create non-root user

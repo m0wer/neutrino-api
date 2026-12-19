@@ -6,12 +6,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 
 # Update these reviewed pins together, then run this script before each release.
-GO_VERSION="1.27.1"
-ALPINE_VERSION="3.23.5"
+GO_VERSION="1.27.5"
+ALPINE_VERSION="3.25.1"
 NEUTRINO_VERSION="v0.18.0"
 NEUTRINO_FORK_VERSION="v0.0.0-20260823192754-eae1fa650415"
-BTCD_VERSION="v0.26.2"
-STATICCHECK_VERSION="v0.8.1"
+BTCD_VERSION="v0.28.0"
+STATICCHECK_VERSION="v0.8.2"
 BITCOIND_IMAGE="kylemanna/bitcoind@sha256:86bbcaa99bf3bf3d5df7fd6d9217b3a41194db4c4e34385064f2cfc9fa7bdf91"
 GO_IMAGE="golang:${GO_VERSION}-bookworm"
 
@@ -89,41 +89,41 @@ root = pathlib.Path(root_value)
 # Each count is deliberate. A mismatch means a workflow or managed file changed
 # and this updater must be reviewed instead of silently leaving a stale pin.
 rules: list[tuple[str, str, str, int]] = [
-    ("neutrino_server/Dockerfile", r"^FROM golang:[^ ]+ AS builder$", f"FROM golang:{go_version}-alpine3.23 AS builder", 1),
+    ("neutrino_server/Dockerfile", r"^FROM golang:[^ ]+ AS builder$", f"FROM golang:{go_version}-alpine{'.'.join(alpine_version.split('.')[:2])} AS builder", 1),
     ("neutrino_server/Dockerfile", r"^FROM alpine:[^ ]+$", f"FROM alpine:{alpine_version}", 1),
     ("docker-compose.yml", r"(?m)^    image: kylemanna/bitcoind(?:[:@][^\n]+)$", f"    image: {bitcoind_image}", 1),
     ("scripts/release-build-sign.sh", r'^GO_VERSION="[^"]+"$', f'GO_VERSION="{go_version}"', 1),
     ("scripts/verify-release-build.sh", r'^GO_VERSION="[^"]+"$', f'GO_VERSION="{go_version}"', 1),
     (".pre-commit-config.yaml", r"honnef\.co/go/tools/cmd/staticcheck@v[0-9.]+", f"honnef.co/go/tools/cmd/staticcheck@{staticcheck_version}", 1),
     (".github/workflows/release.yaml", r"actions/checkout@v[0-9.]+", "actions/checkout@v7.0.1", 4),
-    (".github/workflows/release.yaml", r"actions/setup-go@v[0-9.]+", "actions/setup-go@v7.0.0", 1),
-    (".github/workflows/release.yaml", r"actions/upload-artifact@v[0-9.]+", "actions/upload-artifact@v7.0.1", 1),
-    (".github/workflows/release.yaml", r"actions/download-artifact@v[0-9.]+", "actions/download-artifact@v8.0.1", 1),
-    (".github/workflows/release.yaml", r"docker/setup-qemu-action@v[0-9.]+", "docker/setup-qemu-action@v4.3.0", 1),
-    (".github/workflows/release.yaml", r"docker/setup-buildx-action@v[0-9.]+", "docker/setup-buildx-action@v4.3.0", 1),
-    (".github/workflows/release.yaml", r"docker/login-action@v[0-9.]+", "docker/login-action@v4.6.0", 1),
+    (".github/workflows/release.yaml", r"actions/setup-go@v[0-9.]+", "actions/setup-go@v7.1.0", 1),
+    (".github/workflows/release.yaml", r"actions/upload-artifact@v[0-9.]+", "actions/upload-artifact@v7.0.2", 1),
+    (".github/workflows/release.yaml", r"actions/download-artifact@v[0-9.]+", "actions/download-artifact@v8.0.2", 1),
+    (".github/workflows/release.yaml", r"docker/setup-qemu-action@v[0-9.]+", "docker/setup-qemu-action@v4.4.0", 1),
+    (".github/workflows/release.yaml", r"docker/setup-buildx-action@v[0-9.]+", "docker/setup-buildx-action@v4.4.1", 1),
+    (".github/workflows/release.yaml", r"docker/login-action@v[0-9.]+", "docker/login-action@v4.8.0", 1),
     (".github/workflows/release.yaml", r"docker/metadata-action@v[0-9.]+", "docker/metadata-action@v6.2.0", 1),
-    (".github/workflows/release.yaml", r"docker/build-push-action@v[0-9.]+", "docker/build-push-action@v7.3.0", 1),
+    (".github/workflows/release.yaml", r"docker/build-push-action@v[0-9.]+", "docker/build-push-action@v7.4.0", 1),
     (".github/workflows/release.yaml", r"go-version: '[0-9.]+'", f"go-version: '{go_version}'", 1),
     (".github/workflows/test.yaml", r"actions/checkout@v[0-9.]+", "actions/checkout@v7.0.1", 3),
-    (".github/workflows/test.yaml", r"actions/setup-go@v[0-9.]+", "actions/setup-go@v7.0.0", 1),
-    (".github/workflows/test.yaml", r"codecov/codecov-action@v[0-9.]+", "codecov/codecov-action@v7.0.0", 1),
+    (".github/workflows/test.yaml", r"actions/setup-go@v[0-9.]+", "actions/setup-go@v7.1.0", 1),
+    (".github/workflows/test.yaml", r"codecov/codecov-action@v[0-9.]+", "codecov/codecov-action@v7.1.1", 1),
     (".github/workflows/test.yaml", r"go-version: '[0-9.]+'", f"go-version: '{go_version}'", 1),
     (".github/workflows/test.yaml", r"honnef\.co/go/tools/cmd/staticcheck@(?:latest|v[0-9.]+)", f"honnef.co/go/tools/cmd/staticcheck@{staticcheck_version}", 1),
     (".github/workflows/e2e-mainnet.yaml", r"actions/checkout@v[0-9.]+", "actions/checkout@v7.0.1", 1),
-    (".github/workflows/e2e-mainnet.yaml", r"actions/setup-go@v[0-9.]+", "actions/setup-go@v7.0.0", 1),
-    (".github/workflows/e2e-mainnet.yaml", r"actions/upload-artifact@v[0-9.]+", "actions/upload-artifact@v7.0.1", 1),
+    (".github/workflows/e2e-mainnet.yaml", r"actions/setup-go@v[0-9.]+", "actions/setup-go@v7.1.0", 1),
+    (".github/workflows/e2e-mainnet.yaml", r"actions/upload-artifact@v[0-9.]+", "actions/upload-artifact@v7.0.2", 1),
     (".github/workflows/e2e-mainnet.yaml", r"go-version: '[0-9.]+'", f"go-version: '{go_version}'", 1),
     (".github/workflows/pre-commit.yaml", r"actions/checkout@v[0-9.]+", "actions/checkout@v7.0.1", 1),
-    (".github/workflows/pre-commit.yaml", r"actions/setup-go@v[0-9.]+", "actions/setup-go@v7.0.0", 1),
-    (".github/workflows/pre-commit.yaml", r"actions/setup-python@v[0-9.]+", "actions/setup-python@v7.0.0", 1),
+    (".github/workflows/pre-commit.yaml", r"actions/setup-go@v[0-9.]+", "actions/setup-go@v7.1.0", 1),
+    (".github/workflows/pre-commit.yaml", r"actions/setup-python@v[0-9.]+", "actions/setup-python@v7.1.0", 1),
     (".github/workflows/pre-commit.yaml", r"pre-commit/action@v[0-9.]+", "pre-commit/action@v3.0.1", 1),
     (".github/workflows/pre-commit.yaml", r"go-version: '[0-9.]+'", f"go-version: '{go_version}'", 1),
     (".github/workflows/docker.yaml", r"actions/checkout@v[0-9.]+", "actions/checkout@v7.0.1", 1),
-    (".github/workflows/docker.yaml", r"docker/setup-buildx-action@v[0-9.]+", "docker/setup-buildx-action@v4.3.0", 1),
-    (".github/workflows/docker.yaml", r"docker/login-action@v[0-9.]+", "docker/login-action@v4.6.0", 1),
+    (".github/workflows/docker.yaml", r"docker/setup-buildx-action@v[0-9.]+", "docker/setup-buildx-action@v4.4.1", 1),
+    (".github/workflows/docker.yaml", r"docker/login-action@v[0-9.]+", "docker/login-action@v4.8.0", 1),
     (".github/workflows/docker.yaml", r"docker/metadata-action@v[0-9.]+", "docker/metadata-action@v6.2.0", 1),
-    (".github/workflows/docker.yaml", r"docker/build-push-action@v[0-9.]+", "docker/build-push-action@v7.3.0", 1),
+    (".github/workflows/docker.yaml", r"docker/build-push-action@v[0-9.]+", "docker/build-push-action@v7.4.0", 1),
 ]
 
 changed: list[str] = []
@@ -212,6 +212,9 @@ run_go mod edit -require="github.com/lightninglabs/neutrino@${NEUTRINO_VERSION}"
 run_go mod edit -replace="github.com/lightninglabs/neutrino=github.com/m0wer/neutrino@${NEUTRINO_FORK_VERSION}"
 run_go get "github.com/btcsuite/btcd@${BTCD_VERSION}"
 run_go get -u ./...
+# go get -u can raise the replaced neutrino requirement to an untagged upstream
+# pseudo-version; the replace directive selects the code, so keep the reviewed pin.
+run_go mod edit -require="github.com/lightninglabs/neutrino@${NEUTRINO_VERSION}"
 run_go mod tidy
 run_go mod verify
 
